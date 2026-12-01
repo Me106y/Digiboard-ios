@@ -21,10 +21,6 @@ struct RunReportView: View {
                     chartCard(title: "帧率 FPS", systemImage: "speedometer", tint: .green) { fpsChart }
                     chartCard(title: "内存 MB", systemImage: "memorychip", tint: .blue) { memoryChart }
                     chartCard(title: "CPU %", systemImage: "cpu", tint: .orange) { cpuChart }
-                    if report.hasBattery {
-                        chartCard(title: "电量 %", systemImage: "battery.75", tint: .yellow) { batteryChart }
-                    }
-                    chartCard(title: "热状态", systemImage: "thermometer.medium", tint: .red) { thermalChart }
                     exportSection
                 }
                 .padding(20)
@@ -73,15 +69,6 @@ struct RunReportView: View {
             tile("峰值内存", String(format: "%.0f", report.peakMemoryMB), "MB", .blue)
             tile("内存增长", String(format: "%+.0f", report.memoryGrowthMB), "MB", .blue)
             tile("平均 / 峰值 CPU", String(format: "%.0f / %.0f", report.meanCPU, report.peakCPU), "%", .orange)
-            tile("最高热状态", report.maxThermalText, "", .red)
-            if report.hasBattery {
-                tile("电量 起→止", String(format: "%.0f%% → %.0f%%",
-                                         report.batteryStart * 100, report.batteryEnd * 100), "", .yellow)
-                tile("耗电速率",
-                     report.drainPercentPerHour > 0
-                        ? String(format: "%.1f", report.drainPercentPerHour) : "—",
-                     "%/h", .yellow)
-            }
         }
     }
 
@@ -163,39 +150,7 @@ struct RunReportView: View {
         .chartXAxisLabel("秒")
     }
 
-    private var batteryChart: some View {
-        Chart(samples) { sample in
-            if sample.batteryLevel >= 0 {
-                LineMark(x: .value("时间", sample.time),
-                         y: .value("电量", sample.batteryLevel * 100))
-                    .interpolationMethod(.monotone)
-                    .foregroundStyle(.yellow)
-            }
-        }
-        .chartXAxisLabel("秒")
-    }
 
-    private var thermalChart: some View {
-        Chart(samples) { sample in
-            LineMark(x: .value("时间", sample.time),
-                     y: .value("档位", Double(sample.thermalLevel)))
-                .interpolationMethod(.stepEnd)
-                .foregroundStyle(.red)
-        }
-        .chartYScale(domain: 0.0...3.0)
-        .chartYAxis {
-            AxisMarks(values: [0.0, 1.0, 2.0, 3.0]) { value in
-                AxisGridLine()
-                AxisValueLabel {
-                    if let level = value.as(Double.self) {
-                        Text(ThermalLevel.text(Int(level)))
-                            .font(.system(size: 9))
-                    }
-                }
-            }
-        }
-        .chartXAxisLabel("秒")
-    }
 
     // MARK: - 导出
 
@@ -249,22 +204,7 @@ struct RunReportView: View {
 }
 
 #Preview {
-    RunReportView(report: RunReport(title: "sample_whiteboard.mp4",
-                                    resolution: CGSize(width: 1920, height: 1080),
-                                    duration: 7.5,
-                                    frames: 225,
-                                    samples: (0..<15).map { index in
-                                        MetricSample(time: Double(index) * 0.5,
-                                                     fps: 30 - Double(index % 3),
-                                                     frameMillis: 12,
-                                                     inferenceMillis: 8,
-                                                     residentMB: 180 + Double(index),
-                                                     availableMB: 1200,
-                                                     cpuPercent: 40 + Double(index),
-                                                     thermalLevel: index > 10 ? 1 : 0,
-                                                     batteryLevel: 0.8 - Double(index) * 0.002,
-                                                     drainPercentPerHour: 6.5)
-                                    }),
+    RunReportView(report: previewReport,
                   processedVideoURL: nil,
                   reportCSVURL: nil,
                   isSaving: false,
@@ -272,4 +212,29 @@ struct RunReportView: View {
                   onSaveToPhotos: {},
                   onReplay: {},
                   onClose: {})
+}
+
+/// 预览用样例报告。单独抽出来，避免把整段构造塞进 `#Preview` 的单个表达式里
+/// ——表达式过大会让 Swift 类型检查超时（"unable to type-check in reasonable time"）。
+private var previewReport: RunReport {
+    let samples: [MetricSample] = (0..<15).map { (index: Int) -> MetricSample in
+        let t: Double = Double(index) * 0.5
+        let fps: Double = 30 - Double(index % 3)
+        let residentMB: Double = 180 + Double(index)
+        let cpuPercent: Double = 40 + Double(index)
+        return MetricSample(time: t,
+                            fps: fps,
+                            frameMillis: 12,
+                            gpuMillis: 9,
+                            inferenceMillis: 8,
+                            residentMB: residentMB,
+                            availableMB: 1200,
+                            cpuPercent: cpuPercent)
+    }
+    let report = RunReport(title: "sample_whiteboard.mp4",
+                           resolution: CGSize(width: 1920, height: 1080),
+                           duration: 7.5,
+                           frames: 225,
+                           samples: samples)
+    return report
 }

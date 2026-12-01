@@ -59,11 +59,15 @@ enum RestorationMetrics {
             }
             // 尺寸不同时由 CGContext 负责缩放对齐
             ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            // 注意：这里必须走 base 指针读取，不能再引用闭包外的 `rgba`。
+            // `withUnsafeMutableBytes` 是 mutating 调用，闭包内再访问 `rgba`
+            // 属重叠独占访问，Swift 会直接编译报错。
+            let pixels = base.assumingMemoryBound(to: UInt8.self)
             var out = [Float](repeating: 0, count: width * height)
             for i in 0..<(width * height) {
-                let r = Float(rgba[i * 4])
-                let g = Float(rgba[i * 4 + 1])
-                let b = Float(rgba[i * 4 + 2])
+                let r = Float(pixels[i * 4])
+                let g = Float(pixels[i * 4 + 1])
+                let b = Float(pixels[i * 4 + 2])
                 out[i] = 0.299 * r + 0.587 * g + 0.114 * b
             }
             return out

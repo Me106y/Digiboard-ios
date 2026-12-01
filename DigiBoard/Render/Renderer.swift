@@ -84,7 +84,99 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+    // MARK: - 分阶段计时（DB_STAGE_TIMING=1）
+
+    /// 是否启用逐阶段计时。仅调试用，默认关闭，不影响正常性能。
+    private let stageTimingEnabled =
+        ProcessInfo.processInfo.environment["DB_STAGE_TIMING"] == "1"
+
+    // MARK: - 隔离分阶段测量（DB_ISO=1）
+
+    /// 隔离测量：每组阶段单独提交一个命令缓冲，并 waitUntilCompleted 后再计时，
+    /// 从而排除队列排队等待（逐阶段多缓冲会把等待时间算进去，虚高数倍）。
+    private let isoEnabled = ProcessInfo.processInfo.environment["DB_ISO"] == "1"
+    private let isoFramesPerGroup =
+        Int(ProcessInfo.processInfo.environment["DB_ISO_FRAMES"] ?? "") ?? 60
+    private var isoGroupIndex = 0
+    private var isoFrameInGroup = 0
+    private var isoFinished = false
+
+    /// 与 TMC 表 5 对齐的四组（Source 为 CPU 生产者，单独计；其余为 GPU pass）。
+    private var isoGroups: [(name: String, stages: [String])] {
+        [("Pre-processing", ["SegmentationPreprocess"]),
+         ("Portrait Segmentation", ["DilateMask", "SegmentationAccumulation",
+                                    "AccumulationStore", "SegmentationPostprocess"]),
+         ("Content Restoration", ["OcclusionRemoval", "StoredStore"]),
+         ("Content Enhancement", ["WBDownscale", "Whitebalance", "BinarizeDownscale",
+                                  "BinarizeGraySmall", "BinarizeGrayFull",
+                                  "BinarizationFast", "Saturate", "AddColour"])]
+    }
+
+    /// 逐 pass 的 GPU 时间戳（Metal counter sample buffer）。
+    /// 不改变管线结构，只在每个 render encoder 的首尾各取一次时间戳。
+    private var stageSampleBuffer: MTLCounterSampleBuffer?
+    private var stageSampleCapacity = 0
+    private var stagePassNames: [String] = []
+    private let stageLock = NSLock()
+    private var stageSums: [String: Double] = [:]
+    private var stageCounts: [String: Int] = [:]
+    private var stageMax: [String: Double] = [:]
+
+    private func recordStage(_ name: String, ms: Double) {
+        guard ms.isFinite, ms >= 0 else { return }
+        stageLock.lock()
+        stageSums[name, default: 0] += ms
+        stageCounts[name, default: 0] += 1
+        stageMax[name] = max(stageMax[name] ?? 0, ms)
+        stageLock.unlock()
+    }
+
+    /// 分阶段均值（ms），按名称排序，便于导出成 CSV。
+    func stageSummary() -> [(name: String, mean: Double, max: Double, count: Int)] {
+        stageLock.lock(); defer { stageLock.unlock() }
+        return stageSums.keys.sorted().map { key in
+            let count = stageCounts[key] ?? 0
+            let sum = stageSums[key] ?? 0
+            return (key, count > 0 ? sum / Double(count) : 0, stageMax[key] ?? 0, count)
+        }
+    }
+
+    private func stageCounterBuffer(passCount: Int) -> MTLCounterSampleBuffer? {
+        guard stageTimingEnabled, passCount > 0 else { return nil }
+        // 注意：AGXG17（A18）上 supportsCounterSampling 返回 true，但 render encoder
+        // 调用 sampleCounters 会直接断言崩溃（MTLReportFailure）。因此默认不启用 GPU 采样。
+        guard ProcessInfo.processInfo.environment["DB_STAGE_GPU"] == "1",
+              metal.device.supportsCounterSampling(.atStageBoundary),
+              let counterSet = metal.device.counterSets?.first(where: {
+                  $0.name == MTLCommonCounterSet.timestamp.rawValue
+              }) else { return nil }
+        if let existing = stageSampleBuffer, stageSampleCapacity >= passCount {
+            return existing
+        }
+        let descriptor = MTLCounterSampleBufferDescriptor()
+        descriptor.counterSet = counterSet
+        descriptor.sampleCount = passCount
+        descriptor.storageMode = .shared
+        guard let buffer = try? metal.device.makeCounterSampleBuffer(descriptor: descriptor) else {
+            return nil
+        }
+        stageSampleBuffer = buffer
+        stageSampleCapacity = passCount
+        return buffer
+    }
+
     func draw(in view: MTKView) {
+        // 逐阶段 GPU 计时模式：每个阶段单独一个命令缓冲，用 gpuStart/EndTime 取该段 GPU 时间。
+        // 仅调试用（DB_STAGE_GPU=1），会多出若干次 commit 开销，数字只用于展示各阶段占比。
+        if stageTimingEnabled,
+           ProcessInfo.processInfo.environment["DB_STAGE_GPU"] == "1",
+           captureRequest == nil, recordHandle == nil,
+           let drawable = view.currentDrawable,
+           let passDescriptor = view.currentRenderPassDescriptor {
+            drawStageTimed(view: view, drawable: drawable, passDescriptor: passDescriptor)
+            return
+        }
+
         guard let drawable = view.currentDrawable,
               let passDescriptor = view.currentRenderPassDescriptor,
               let commandBuffer = metal.commandQueue.makeCommandBuffer() else {
@@ -113,15 +205,23 @@ final class Renderer: NSObject, MTKViewDelegate {
 
         // 2) CPU 生产者先填内容
         for case let producer as TextureProducer in nodes {
+            let producerStart = CACurrentMediaTime()
             do {
                 try producer.produce(ctx, texture: ctx.texture(producer.output))
             } catch {
                 print("[Renderer] producer \(producer.name) 失败: \(error)")
             }
+            if stageTimingEnabled {
+                recordStage(producer.name, ms: (CACurrentMediaTime() - producerStart) * 1000)
+            }
         }
 
         // 3) GPU 阶段按序编码；drawable 的第一次 pass 负责 clear，后续 pass 用 load
         var drawableCleared = false
+        let renderPassCount = nodes.reduce(0) { $0 + ($1 is RenderStage ? 1 : 0) }
+        let stageSample = stageCounterBuffer(passCount: renderPassCount)
+        stagePassNames.removeAll(keepingCapacity: true)
+        var stagePassIndex = 0
         for case let stage as RenderStage in nodes {
             let descriptor: MTLRenderPassDescriptor
             if let output = (stage as? OffscreenRenderStage)?.output {
@@ -212,6 +312,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 
         let cpuSeconds = CACurrentMediaTime() - cpuStart
+        let passNames = stagePassNames
         commandBuffer.addCompletedHandler { [weak self] buffer in
             guard let self else { return }
 
@@ -258,11 +359,167 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             self.stats.record(gpuSeconds: buffer.gpuEndTime - buffer.gpuStartTime,
                               cpuSeconds: cpuSeconds)
+
             self.inFlight.signal()
         }
         inFlight.wait()
         commandBuffer.present(drawable)
         commandBuffer.commit()
+
+        // 隔离分阶段测量：等本帧真正跑完，再单独提交「只含一组阶段」的探针并同步等待，
+        // 这样计时不含排队等待。会显著降低帧率，仅用于取分阶段数据。
+        if isoEnabled, !isoFinished {
+            commandBuffer.waitUntilCompleted()
+            let groups = isoGroups
+            if isoGroupIndex < groups.count {
+                let group = groups[isoGroupIndex]
+                if let ms = probeGroup(group.stages, ctx: ctx) {
+                    recordStage("ISO \(group.name)", ms: ms)
+                }
+                isoFrameInGroup += 1
+                if isoFrameInGroup >= isoFramesPerGroup {
+                    isoFrameInGroup = 0
+                    isoGroupIndex += 1
+                    if isoGroupIndex >= groups.count { isoFinished = true }
+                }
+            }
+        }
+    }
+
+    /// 只跑给定阶段（离屏），提交后同步等待，返回该组真实 GPU 耗时（ms）。
+    private func probeGroup(_ names: [String], ctx: FrameContext) -> Double? {
+        guard let buffer = metal.commandQueue.makeCommandBuffer() else { return nil }
+        let stages = nodes.compactMap { $0 as? RenderStage }.filter { names.contains($0.name) }
+        guard !stages.isEmpty else { return nil }
+        var encoded = 0
+        for stage in stages {
+            guard let output = (stage as? OffscreenRenderStage)?.output,
+                  let texture = try? ctx.texture(output) else { continue }
+            let descriptor = MTLRenderPassDescriptor()
+            descriptor.colorAttachments[0].texture = texture
+            descriptor.colorAttachments[0].loadAction = .clear
+            descriptor.colorAttachments[0].storeAction = .store
+            descriptor.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+            stage.prepare(ctx)
+            guard let encoder = buffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            encoder.label = stage.name
+            _ = try? stage.encode(ctx, encoder: encoder)
+            encoder.endEncoding()
+            encoded += 1
+        }
+        guard encoded > 0 else { return nil }
+        buffer.commit()
+        buffer.waitUntilCompleted()
+        return (buffer.gpuEndTime - buffer.gpuStartTime) * 1000
+    }
+
+    /// 逐阶段计时版本：每个 render stage 单独一个命令缓冲。
+    /// 与正常路径的区别仅在于提交粒度，管线连线与描述符完全一致。
+    private func drawStageTimed(view: MTKView,
+                                drawable: CAMetalDrawable,
+                                passDescriptor: MTLRenderPassDescriptor) {
+        inFlight.wait()
+        let cpuStart = CACurrentMediaTime()
+        guard let frameBuffer = metal.commandQueue.makeCommandBuffer() else {
+            inFlight.signal()
+            return
+        }
+        let ctx = FrameContext(metal: metal,
+                               commandBuffer: frameBuffer,
+                               drawableSize: view.drawableSize)
+
+        for node in nodes {
+            for handle in node.inputs { resolve(handle, into: ctx) }
+            if let out = node.outputHandle { resolve(out, into: ctx) }
+        }
+
+        for case let producer as TextureProducer in nodes {
+            let started = CACurrentMediaTime()
+            do {
+                try producer.produce(ctx, texture: ctx.texture(producer.output))
+            } catch {
+                print("[Renderer] producer \(producer.name) 失败: \(error)")
+            }
+            recordStage("\(producer.name)", ms: (CACurrentMediaTime() - started) * 1000)
+        }
+
+        let consumers: [(TextureConsumer, MTLTexture)] = nodes.compactMap { node in
+            guard let consumer = node as? TextureConsumer,
+                  let texture = try? ctx.texture(consumer.consumed) else { return nil }
+            return (consumer, texture)
+        }
+        let recyclables: [(TextureSpec, MTLTexture)] = nodes.compactMap { node in
+            guard let out = node.outputHandle, !out.spec.persistent,
+                  let texture = try? ctx.texture(out) else { return nil }
+            return (out.spec, texture)
+        }
+
+        let renderStages = nodes.compactMap { $0 as? RenderStage }
+        var drawableCleared = false
+
+        for (index, stage) in renderStages.enumerated() {
+            let descriptor: MTLRenderPassDescriptor
+            if let output = (stage as? OffscreenRenderStage)?.output {
+                descriptor = MTLRenderPassDescriptor()
+                descriptor.colorAttachments[0].texture = try? ctx.texture(output)
+                descriptor.colorAttachments[0].loadAction = .clear
+                descriptor.colorAttachments[0].storeAction = .store
+                descriptor.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1)
+            } else {
+                descriptor = passDescriptor.copy() as! MTLRenderPassDescriptor
+                descriptor.colorAttachments[0].loadAction = drawableCleared ? .load : .clear
+                descriptor.colorAttachments[0].storeAction = .store
+                descriptor.colorAttachments[0].clearColor = MTLClearColorMake(0.06, 0.07, 0.09, 1)
+                drawableCleared = true
+            }
+
+            stage.prepare(ctx)
+            guard let buffer = metal.commandQueue.makeCommandBuffer(),
+                  let encoder = buffer.makeRenderCommandEncoder(descriptor: descriptor) else { continue }
+            encoder.label = stage.name
+
+            let started = CACurrentMediaTime()
+            do {
+                try stage.encode(ctx, encoder: encoder)
+            } catch {
+                print("[Renderer] stage \(stage.name) 失败: \(error)")
+            }
+            encoder.endEncoding()
+            recordStage("\(stage.name)", ms: (CACurrentMediaTime() - started) * 1000)
+
+            let name = stage.name
+            buffer.addCompletedHandler { [weak self] finished in
+                self?.recordStage("GPU \(name)", ms: (finished.gpuEndTime - finished.gpuStartTime) * 1000)
+            }
+
+            if index == renderStages.count - 1 {
+                buffer.present(drawable)
+                buffer.addCompletedHandler { [weak self] finished in
+                    guard let self else { return }
+                    for (consumer, texture) in consumers {
+                        let bytesPerRow = texture.width * 4
+                        var bytes = [UInt8](repeating: 0, count: bytesPerRow * texture.height)
+                        bytes.withUnsafeMutableBytes { raw in
+                            guard let base = raw.baseAddress else { return }
+                            texture.getBytes(base, bytesPerRow: bytesPerRow,
+                                             from: MTLRegionMake2D(0, 0, texture.width, texture.height),
+                                             mipmapLevel: 0)
+                            consumer.consume(UnsafeRawBufferPointer(raw),
+                                             width: texture.width,
+                                             height: texture.height,
+                                             bytesPerRow: bytesPerRow)
+                        }
+                    }
+                    for (spec, texture) in recyclables {
+                        self.metal.texturePool.recycle(spec, texture)
+                    }
+                    self.stats.record(gpuSeconds: finished.gpuEndTime - finished.gpuStartTime,
+                                      cpuSeconds: CACurrentMediaTime() - cpuStart)
+                    self.inFlight.signal()
+                }
+            }
+            buffer.commit()
+        }
     }
 
     private func resolve(_ handle: TextureHandle, into ctx: FrameContext) {

@@ -48,10 +48,7 @@ final class BoardViewModel: ObservableObject {
     @Published private(set) var residentMemoryMB: Double = 0
     @Published private(set) var availableMemoryMB: Double = -1
     @Published private(set) var cpuPercent: Double = 0
-    @Published private(set) var thermalStateText: String = "正常"
-    @Published private(set) var batteryLevel: Float = -1
     /// 整机耗电速率（%/小时），样本不足时为 -1
-    @Published private(set) var batteryDrainPerHour: Double = -1
     @Published private(set) var inputMode: InputMode = .live
     /// 当前离线视频的文件名（用于界面展示）
     @Published private(set) var videoFileName: String = ""
@@ -168,6 +165,14 @@ final class BoardViewModel: ObservableObject {
             return
         }
 
+        // 调试用：DB_SOURCE=debug 强制走「调试模式」——用内置素材跑一遍，
+        // 管线就绪即自动开始、放完自动写报告与 CSV，便于真机无人值守压测。
+        if ProcessInfo.processInfo.environment["DB_SOURCE"] == "debug",
+           let url = customVideoURL ?? Self.bundledVideoURL {
+            prepareOfflineVideo(url: url, isUserImport: false, debug: true)
+            return
+        }
+
         // 调试用：DB_SOURCE=still 用静态图当输入（用于几何对齐验证，不受视频时间差干扰）
         if ProcessInfo.processInfo.environment["DB_SOURCE"] == "still",
            let still = StillImageFrameSource(device: device, resourceName: "still_sample") {
@@ -204,6 +209,14 @@ final class BoardViewModel: ObservableObject {
     /// 内置测试视频（bundle 里的 sample_whiteboard.mp4）
     private static var bundledVideoURL: URL? {
         Bundle.main.url(forResource: "sample_whiteboard", withExtension: "mp4")
+    }
+
+    /// 长时压测时长（秒）：`DB_BENCH=<秒>` 时启用。
+    /// 启用后素材循环播放，到点自动收尾并写报告 CSV，用于真机 thermal / memory / FPS 漂移观测。
+    static var benchSeconds: Double? {
+        guard let raw = ProcessInfo.processInfo.environment["DB_BENCH"],
+              let value = Double(raw), value > 0 else { return nil }
+        return value
     }
 
     /// 界面上的「实时视频 / 离线视频」切换
@@ -278,8 +291,9 @@ final class BoardViewModel: ObservableObject {
                 guard let device = MTLCreateSystemDefaultDevice() else {
                     throw VideoSourceError.textureCacheFailed
                 }
-                // 调试模式：不循环，放完停在最后一帧
-                let source = try VideoFrameSource(url: videoURL, device: device, loops: !debug)
+                // 调试模式：不循环，放完停在最后一帧；长时压测（DB_BENCH）则循环播放，由计时器收尾
+                let source = try VideoFrameSource(url: videoURL, device: device,
+                                                  loops: !debug || Self.benchSeconds != nil)
 
                 DispatchQueue.main.async {
                     guard let self else { return }
@@ -455,20 +469,15 @@ final class BoardViewModel: ObservableObject {
         residentMemoryMB = device.residentMB
         availableMemoryMB = device.availableMB
         cpuPercent = device.cpuPercent
-        thermalStateText = deviceStats.thermalStateText
-        batteryLevel = device.batteryLevel
-        batteryDrainPerHour = device.batteryDrainPercentPerHour
 
         guard inputMode.isDebug, debugPhase == .running else { return }
         recorder.append(fps: fps,
                         frameMillis: frameMillis,
+                        gpuMillis: renderer?.stats.lastGPUMillis ?? 0,
                         inferenceMillis: inferenceMillis,
                         residentMB: device.residentMB,
                         availableMB: device.availableMB,
-                        cpuPercent: device.cpuPercent,
-                        thermal: device.thermalState,
-                        batteryLevel: Double(device.batteryLevel),
-                        drainPercentPerHour: device.batteryDrainPercentPerHour)
+                        cpuPercent: device.cpuPercent)
         if let video = videoSource, video.estimatedFrames > 0 {
             debugProgress = min(1, Double(video.decodedFrames) / Double(video.estimatedFrames))
         }
@@ -480,13 +489,7 @@ final class BoardViewModel: ObservableObject {
             extra = " 解码\(video.decodedFrames)帧 循环\(video.loopCount)次"
         }
         var power = String(format: "内存%.0fMB 可用%.0fMB CPU%.0f%% 热%@",
-                           residentMemoryMB, availableMemoryMB, cpuPercent, deviceStats.thermalStateText)
-        if batteryLevel >= 0 {
-            power += String(format: " 电量%.0f%%", batteryLevel * 100)
-            if batteryDrainPerHour > 0 {
-                power += String(format: " 耗电%.1f%%/h", batteryDrainPerHour)
-            }
-        }
+                           residentMemoryMB, availableMemoryMB, cpuPercent)
         print(String(format: "[STAT] %@ %.1ffps 帧%.1fms 分割%.0fms 前景%.1f%% mask滞后%.0f帧(峰值%.0f) %@%@",
                      inputMode.rawValue, fps, frameMillis,
                      inferenceMillis, foregroundRatio * 100,
@@ -506,11 +509,23 @@ final class BoardViewModel: ObservableObject {
         debugProgress = 0
         isReportPresented = false
         canvasPaused = false
+        // 长时压测不走录屏路径：逐阶段计时需要每阶段独立命令缓冲，
+        // 与录屏的 blit 互斥（见 Renderer.drawStageTimed）。
+        if Self.benchSeconds != nil { isRecordingProcessedVideo = false }
         debugPhase = .running
         recorder.start()
         // 先采一次：让 CPU% 有个基准点，并把耗电计时的起点定在这里
         _ = deviceStats.sample()
         print("[Debug] 开始跑测：\(videoFileName)，预计 \(videoSource?.estimatedFrames ?? 0) 帧")
+
+        // 长时压测：素材循环播放，到时间点主动收尾（不依赖 onFinished）
+        if let seconds = Self.benchSeconds {
+            print("[Bench] 长时压测：\(Int(seconds))s 后自动收尾")
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+                guard let self, self.debugPhase == .running else { return }
+                self.debugRunDidFinish()
+            }
+        }
 
         guard isRecordingProcessedVideo else { return }
         guard let writer = try? ProcessedVideoWriter(size: size) else {
@@ -545,6 +560,10 @@ final class BoardViewModel: ObservableObject {
                                           frames: videoSource?.decodedFrames ?? 0)
         report = finished
         reportCSVURL = Self.writeReportCSV(finished)
+        if let stages = renderer?.stageSummary(), !stages.isEmpty {
+            let url = Self.writeStageCSV(stages)
+            print("[Stage] 分阶段数据已写入 \(url?.path ?? "失败")")
+        }
         isReportPresented = true
         print("[Debug] 跑测结束：\(finished.frames) 帧，平均 "
               + String(format: "%.1ffps", finished.meanFPS))
@@ -617,6 +636,27 @@ final class BoardViewModel: ObservableObject {
         debugPhase = .idle
         canvasPaused = false
         isReportPresented = false
+    }
+
+    /// 把逐阶段耗时写进 Documents/（DB_STAGE_TIMING=1 时才产出）。
+    private static func writeStageCSV(_ stages: [(name: String, mean: Double, max: Double, count: Int)]) -> URL? {
+        guard let documents = FileManager.default.urls(for: .documentDirectory,
+                                                       in: .userDomainMask).first else { return nil }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let url = documents.appendingPathComponent("digiboard-stages-\(formatter.string(from: Date())).csv")
+        var lines = ["stage,mean_ms,max_ms,samples"]
+        for item in stages {
+            lines.append(String(format: "%@,%.3f,%.3f,%d", item.name, item.mean, item.max, item.count))
+        }
+        do {
+            try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            print("[Stage] CSV 写入失败：\(error)")
+            return nil
+        }
     }
 
     /// 把报告明细写进 Documents/，便于跑完用 devicectl 把原始数据拉回本机分析。

@@ -14,17 +14,13 @@ struct MetricSample: Identifiable {
     let fps: Double
     /// 上一帧的管线 CPU 耗时（ms）
     let frameMillis: Double
+    /// 上一帧的 GPU 耗时（ms）；Metal 管线真实开销
+    let gpuMillis: Double
     /// 最近一次分割推理耗时（ms）
     let inferenceMillis: Double
     let residentMB: Double
     let availableMB: Double
     let cpuPercent: Double
-    /// 热压力档位：0 正常 / 1 偏热 / 2 过热降频 / 3 严重过热
-    let thermalLevel: Int
-    /// 电量 0…1，不可用时为 -1
-    let batteryLevel: Double
-    /// 整机耗电速率（%/小时），样本不足时为 -1
-    let drainPercentPerHour: Double
 }
 
 /// `ProcessInfo.ThermalState` ↔ 档位 / 文案（报告与图表共用一套口径）。
@@ -80,23 +76,16 @@ struct RunReport {
     var meanCPU: Double { Self.average(samples.map(\.cpuPercent)) }
     var peakCPU: Double { samples.map(\.cpuPercent).max() ?? 0 }
 
-    var maxThermalLevel: Int { samples.map(\.thermalLevel).max() ?? 0 }
-    var maxThermalText: String { ThermalLevel.text(maxThermalLevel) }
 
-    /// 电量不可用（模拟器）时为 -1
-    var batteryStart: Double { samples.first(where: { $0.batteryLevel >= 0 })?.batteryLevel ?? -1 }
-    var batteryEnd: Double { samples.last(where: { $0.batteryLevel >= 0 })?.batteryLevel ?? -1 }
-    var drainPercentPerHour: Double { samples.last(where: { $0.drainPercentPerHour > 0 })?.drainPercentPerHour ?? -1 }
-    var hasBattery: Bool { samples.contains { $0.batteryLevel >= 0 } }
 
     /// 直接落盘用的 CSV（与脚本侧 `eval_restoration_video.py` 的明细表同风格）
     func csv() -> String {
-        var lines = ["time_s,fps,frame_ms,inference_ms,resident_mb,available_mb,cpu_percent,thermal,battery_level"]
+        var lines = ["time_s,fps,frame_ms,gpu_ms,inference_ms,resident_mb,available_mb,cpu_percent"]
         for sample in samples {
-            lines.append(String(format: "%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f,%d,%.3f",
-                                sample.time, sample.fps, sample.frameMillis, sample.inferenceMillis,
-                                sample.residentMB, sample.availableMB, sample.cpuPercent,
-                                sample.thermalLevel, sample.batteryLevel))
+            lines.append(String(format: "%.2f,%.2f,%.2f,%.2f,%.2f,%.1f,%.1f,%.1f",
+                                sample.time, sample.fps, sample.frameMillis,
+                                sample.gpuMillis, sample.inferenceMillis,
+                                sample.residentMB, sample.availableMB, sample.cpuPercent))
         }
         return lines.joined(separator: "\n")
     }
@@ -139,24 +128,20 @@ final class RunRecorder {
 
     func append(fps: Double,
                 frameMillis: Double,
+                gpuMillis: Double,
                 inferenceMillis: Double,
                 residentMB: Double,
                 availableMB: Double,
-                cpuPercent: Double,
-                thermal: ProcessInfo.ThermalState,
-                batteryLevel: Double,
-                drainPercentPerHour: Double) {
+                cpuPercent: Double) {
         guard isRecording else { return }
         samples.append(MetricSample(time: CACurrentMediaTime() - startTime,
                                     fps: fps,
                                     frameMillis: frameMillis,
+                                    gpuMillis: gpuMillis,
                                     inferenceMillis: inferenceMillis,
                                     residentMB: residentMB,
                                     availableMB: availableMB,
-                                    cpuPercent: cpuPercent,
-                                    thermalLevel: ThermalLevel.level(of: thermal),
-                                    batteryLevel: batteryLevel,
-                                    drainPercentPerHour: drainPercentPerHour))
+                                    cpuPercent: cpuPercent))
     }
 
     func makeReport(title: String, resolution: CGSize, frames: Int) -> RunReport {
