@@ -2,24 +2,14 @@
 
 移动端「数字无遮挡白板」系统的 **iOS 原生实现**。
 
-> 相机取景 → 人像分割 → 时序背景重建（去遮挡）→ 透视校正 → 图像增强 → 全屏显示
+> 相机取景 → 人像分割 → 时序背景重建（去遮挡）→ 图像增强 → 全屏显示
 
 本仓库是 [Me106y/DigiBoard](https://github.com/Me106y/DigiBoard) 的 Android 版在 iOS 上的
 **算法对等、实现重写**版本。不是 Kotlin→Swift 的逐行翻译，而是用现代图形栈重写同一条算法链。
 
 ## 文档
 
-| 文件 | 说明 |
-| --- | --- |
-| [`PRD.html`](PRD.html) | **产品与移植文档（推荐阅读，含导航与打印）** |
-| [`PRD.md`](PRD.md) | 同一份文档的 Markdown 母本 |
-| [`docs/glsl-to-msl.md`](docs/glsl-to-msl.md) | 28 个 GLSL 着色器的逐条移植对照 |
-
-打开方式：
-
-```bash
-open PRD.html
-```
+[`docs/glsl-to-msl.md`](docs/glsl-to-msl.md)：28 个 GLSL 着色器的逐条移植对照。
 
 ## 图标
 
@@ -38,10 +28,9 @@ scripts/.venv/bin/python scripts/assets/make_app_icon.py
 ## 技术栈
 
 - **图形**：Metal（`MTKView` + `CVMetalTextureCache`），21 个 MSL 着色器，26 个管线节点
-- **推理**：Core ML（`PP-HumanSegV2 portrait`，pdmodel → ONNX → `.mlpackage`），ANE 加速
+- **推理核心（自研）**：iOS 端推理/渲染管线及前后处理调度由本项目用 Swift 自行实现，基于系统 Core ML 在 ANE 上执行；内置分割模型为 PaddleSeg `PP-HumanSegV2 portrait`（pdmodel → ONNX → `.mlpackage`）。
 - **相机**：AVFoundation，1920×1080 @ 30fps，`32BGRA` 零拷贝
 - **界面**：SwiftUI 外壳 + UIKit `MTKView` 画布
-- **几何**：Swift + `simd`（霍夫直线、最大四边形、单应矩阵）
 
 **零第三方二进制依赖。**
 
@@ -100,18 +89,15 @@ xcodebuild test -project DigiBoard.xcodeproj -scheme DigiBoard \
   -destination 'platform=iOS Simulator,name=iPhone 17'
 ```
 
-详见 [PRD](PRD.html) 的「分期计划与验收标准」。
-
 ## 目录结构
 
 ```
 DigiBoard.xcodeproj     手写工程 + 同步文件夹（新增源文件无需改工程）
 DigiBoard/              App 源码（App / Camera / Render / Pipeline /
-                        Segmentation / Geometry / Shaders / Resources）
+                        Segmentation / Shaders / Resources）
 DigiBoardTests/         单元测试（几何、单应、纹理池）
 docs/glsl-to-msl.md     28 个着色器的逐条移植对照
 scripts/                模型转换与诊断脚本
-PRD.md / PRD.html       本文档
 ```
 
 ## 环境
