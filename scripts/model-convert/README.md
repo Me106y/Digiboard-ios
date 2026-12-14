@@ -6,7 +6,7 @@
 
 - 上游 App 实际加载的是 **PaddleSeg 官方 `PP-HumanSegV2 portrait`**
   （MobileNetV3 骨干 + PPHumanSegHead/ASPP），不是 `model/` 目录里那套自研的
-  `MobileSegV2 + RepViT`。见 PRD「关键发现 01」。
+  `MobileSegV2 + RepViT`。
 - 输入张量 `[1, 3, 144, 256]`（`deploy.yaml` 的 `target_size: [256,144]` 是 PaddleSeg 的 `(w,h)`）。
 - 模型输出是 **ArgMax 的 int64 标签图**，不是概率图。
 
