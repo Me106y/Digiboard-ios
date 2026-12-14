@@ -1,60 +1,56 @@
 # DigiBoard iOS
 
-移动端「数字无遮挡白板」系统的 **iOS 原生实现**。
+DigiBoard 的 iOS 原生实现，用于在手机上把被演讲者挡住的白板画面处理成可读的数字化内容。
 
 > 相机取景 → 人像分割 → 时序背景重建（去遮挡）→ 图像增强 → 全屏显示
 
-本仓库是 [Me106y/DigiBoard](https://github.com/Me106y/DigiBoard) 的 Android 版在 iOS 上的
-**算法对等、实现重写**版本。不是 Kotlin→Swift 的逐行翻译，而是用现代图形栈重写同一条算法链。
+本仓库把 [Me106y/DigiBoard](https://github.com/Me106y/DigiBoard) 的 Android 版移植到了 iOS。算法流程保持一致，代码是按 iOS 的图形栈重写的，不是从 Kotlin 到 Swift 的逐行翻译。
 
 ## 文档
 
-[`docs/glsl-to-msl.md`](docs/glsl-to-msl.md)：28 个 GLSL 着色器的逐条移植对照。
+[`docs/glsl-to-msl.md`](docs/glsl-to-msl.md) 记录了 28 个 GLSL 着色器的移植情况。
 
 ## 图标
 
 ![DigiBoard](docs/app-icon.png)
 
-概念：**白板 + 正在被擦除的人影**——深色人像自左向右渐隐，板上的笔迹从人像身下透出来，
-正是这个 App 在做的事。用脚本绘制而非生成式出图，保证几何精确、小尺寸清晰、可复现：
+图标画的是白板和一个人影。人影从左向右渐隐，白板上的字迹从人影下面露出来。图标由脚本绘制，没有使用生成式出图，可以用下面的命令复现：
 
 ```bash
 scripts/.venv/bin/python scripts/assets/make_app_icon.py
 ```
 
-源图在 `DigiBoard/Resources/Assets.xcassets/AppIcon.appiconset/`（1024×1024，无透明通道，
-其余尺寸由 Xcode 自动生成）。
+源图在 `DigiBoard/Resources/Assets.xcassets/AppIcon.appiconset/`，尺寸为 1024×1024，不含透明通道。其余尺寸由 Xcode 自动生成。
 
 ## 技术栈
 
 - **图形**：Metal（`MTKView` + `CVMetalTextureCache`），21 个 MSL 着色器，26 个管线节点
-- **推理核心（自研）**：iOS 端推理/渲染管线及前后处理调度由本项目用 Swift 自行实现，基于系统 Core ML 在 ANE 上执行；
+- **推理核心（自研）**：iOS 端的推理与渲染管线及前后处理调度由本项目用 Swift 实现，基于系统 Core ML 在 ANE 上执行
 - **相机**：AVFoundation，1920×1080 @ 30fps，`32BGRA` 零拷贝
 - **界面**：SwiftUI 外壳 + UIKit `MTKView` 画布
 
-**零第三方二进制依赖。**
+项目没有第三方二进制依赖。
 
 ## 当前状态
 
-**已收敛为纯自动管线，并支持离线视频测试（可在模拟器直接验证整条链路）。**
+目前只保留自动处理管线，也支持用离线视频测试。模拟器没有相机，默认播放内置视频，因此整条链路可以直接在模拟器上验证。
 
-- 输入：**实时视频**（相机）/ **离线视频** / **调试模式**（分段控件切换；模拟器无相机时默认走内置视频）
+- 输入：实时视频（相机）、离线视频、调试模式，由分段控件切换
 - 处理：人像分割 → 时序背景重建（去遮挡）→ 白平衡 / 自适应二值化 / 色彩还原
-- 不再包含：角点检测、透视校正、拖动与点击交互（已按需求移除）
+- 当前版本不包含角点检测、透视校正以及拖动和点击交互
 
 ### 视频测试
 
-内置测试素材 `DigiBoard/Resources/sample_whiteboard.mp4`
-（真实拍摄：1920×1080 / HEVC Main 10 / HLG / 29.97fps / 7.54s，讲解者在白板前走动）。
-也可以点卡片上的「更换」导入自备视频；导入的文件会被拷贝到 App 沙盒，不受文件选择器
-安全作用域与临时收件箱的影响。模拟器直接运行即可看到完整效果：
+内置素材 `DigiBoard/Resources/sample_whiteboard.mp4` 拍摄于真实白板场景：1920×1080、HEVC Main 10、HLG、29.97fps，时长 7.54 秒，讲解者在白板前走动。点击卡片上的「更换」可以导入自己的视频。导入文件会复制到 App 沙盒，不受文件选择器的安全作用域和临时收件箱影响。
+
+在模拟器里运行即可看到完整效果：
 
 ```bash
 xcodebuild -project DigiBoard.xcodeproj -scheme DigiBoard \
   -destination 'platform=iOS Simulator,name=iPhone 17' build
 ```
 
-**去遮挡实测**（对照合成时使用的干净白板背景真值）：
+**去遮挡实测**（以合成样本所用的干净白板背景为参考）：
 
 | 指标 | 结果 |
 | --- | --- |
@@ -65,24 +61,22 @@ xcodebuild -project DigiBoard.xcodeproj -scheme DigiBoard \
 
 ### 调试模式
 
-同一段离线视频，但**只跑一遍**（不循环）：放完停在最后一帧并弹出资源报告
-（fps / 内存 / CPU 曲线、最高热档、电量起止与耗电速率），同时把**处理后的视频**
-编码成 H.264 存进系统相册，并把逐帧明细写成 CSV 落在沙盒 `Documents/`
-（方便用 devicectl 拉回本机）。录制会多一次 blit + 回读，想要干净的 fps 读数就把
-「保存处理后的视频」关掉再跑一遍做对照。
+调试模式同样播放这段离线视频，但只播放一遍，不循环。播放结束后停在最后一帧并显示资源报告，包括 fps、内存、CPU 曲线、最高热档、电量起止和耗电速率。同时，处理后的视频会编码成 H.264 存入系统相册，逐帧数据会写入沙盒 `Documents/` 下的 CSV，便于用 `devicectl` 拉回本机。
 
-### 分期交付状态
+保存处理后的视频会多一次 blit 和回读。要测干净的 fps，请关闭「保存处理后的视频」后再跑一遍作对照。
 
-| 期 | 内容 | 状态 |
+### 开发阶段
+
+| 阶段 | 内容 | 状态 |
 | --- | --- | --- |
-| P0 | 模型闸门：pdmodel → ONNX → Core ML | ✅ 完成（ONNX↔Core ML 不一致像素 0.073%、前景 IoU 0.9926） |
-| P1 | 渲染骨架 + 静态图 → mask | ✅ 完成（模拟器实测 mask 前景 9.9%） |
-| P2 | 相机链路 + 去遮挡闭环 | ✅ 完成（模拟器视频素材实测去除率 86%，30fps） |
-| P3 | 透视校正 | ⛔ 已按需求移除 |
-| P4 | 图像增强 | ✅ 完成（白平衡 / 自适应二值化 / 色彩还原） |
-| P5 | 交互与收尾 | ✅ 完成（视频测试按钮 + 逐级调试视图 + 单测 + 着色器对照文档） |
+| P0 | 模型检查：pdmodel → ONNX → Core ML | 已完成（ONNX 与 Core ML 不一致像素 0.073%，前景 IoU 0.9926） |
+| P1 | 渲染骨架 + 静态图 → mask | 已完成（模拟器实测 mask 前景 9.9%） |
+| P2 | 相机链路 + 去遮挡闭环 | 已完成（模拟器视频测试去除率 86%，30fps） |
+| P3 | 透视校正 | 已移除 |
+| P4 | 图像增强 | 已完成（白平衡 / 自适应二值化 / 色彩还原） |
+| P5 | 交互与收尾 | 已完成（视频测试按钮、逐级调试视图、单元测试、着色器对照文档） |
 
-跑测试：
+运行测试：
 
 ```bash
 xcodebuild test -project DigiBoard.xcodeproj -scheme DigiBoard \
@@ -108,9 +102,6 @@ scripts/                模型转换与诊断脚本
 
 ## 许可
 
-本移植版基于对上游 [Me106y/DigiBoard](https://github.com/Me106y/DigiBoard) 的重写。
-上游仓库实际附带的许可证为 **GNU General Public License v3.0 (GPL-3.0)**；为与上游保持兼容，
-本仓库同样以 GPL-3.0 发布，完整条款见 [LICENSE](LICENSE)。
+本仓库是对上游 [Me106y/DigiBoard](https://github.com/Me106y/DigiBoard) 的重写。上游仓库附带的许可证是 GNU General Public License v3.0（GPL-3.0），本仓库同样按 GPL-3.0 发布，完整条款见 [LICENSE](LICENSE)。
 
-训练代码与权重位于 [Me106y/PaddleSeg](https://github.com/Me106y/PaddleSeg)，按其自身的
-[Apache-2.0](https://github.com/Me106y/PaddleSeg/blob/main/LICENSE) 许可证发布。
+训练代码与权重在 [Me106y/PaddleSeg](https://github.com/Me106y/PaddleSeg)，按其 [Apache-2.0](https://github.com/Me106y/PaddleSeg/blob/main/LICENSE) 许可证发布。
