@@ -28,7 +28,7 @@ scripts/.venv/bin/python scripts/assets/make_app_icon.py
 ## 技术栈
 
 - **图形**：Metal（`MTKView` + `CVMetalTextureCache`），21 个 MSL 着色器，26 个管线节点
-- **推理核心（自研）**：iOS 端推理/渲染管线及前后处理调度由本项目用 Swift 自行实现，基于系统 Core ML 在 ANE 上执行；内置分割模型为 PaddleSeg `PP-HumanSegV2 portrait`（pdmodel → ONNX → `.mlpackage`）。
+- **推理核心（自研）**：iOS 端推理/渲染管线及前后处理调度由本项目用 Swift 自行实现，基于系统 Core ML 在 ANE 上执行；
 - **相机**：AVFoundation，1920×1080 @ 30fps，`32BGRA` 零拷贝
 - **界面**：SwiftUI 外壳 + UIKit `MTKView` 画布
 
