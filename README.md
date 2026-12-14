@@ -28,7 +28,7 @@ scripts/.venv/bin/python scripts/assets/make_app_icon.py
 ## 技术栈
 
 - **图形**：Metal（`MTKView` + `CVMetalTextureCache`），21 个 MSL 着色器，26 个管线节点
-- **推理核心（自研）**：iOS 端推理/渲染管线及前后处理调度由本项目用 Swift 自行实现，基于系统 Core ML 在 ANE 上执行；
+- **推理核心（自研）**：iOS 端推理/渲染管线及前后处理调度由本项目用 Swift 自行实现，基于系统 Core ML 在 ANE 上执行；内置分割模型为 PaddleSeg `PP-HumanSegV2 portrait`（pdmodel → ONNX → `.mlpackage`）。
 - **相机**：AVFoundation，1920×1080 @ 30fps，`32BGRA` 零拷贝
 - **界面**：SwiftUI 外壳 + UIKit `MTKView` 画布
 
@@ -109,9 +109,8 @@ scripts/                模型转换与诊断脚本
 ## 许可
 
 本移植版基于对上游 [Me106y/DigiBoard](https://github.com/Me106y/DigiBoard) 的重写。
+上游仓库实际附带的许可证为 **GNU General Public License v3.0 (GPL-3.0)**；为与上游保持兼容，
+本仓库同样以 GPL-3.0 发布，完整条款见 [LICENSE](LICENSE)。
 
-上游的许可声明**自身存在矛盾**：README 与徽章写的是 Apache 2.0，链接指向根目录的
-`LICENSE`，但该文件并不存在；而 `WhiteboardApp-main/LICENSE` 的实际内容是
-**GNU GPL v3**。
-
-本仓库**暂未附许可文件**，待按上游实际情况确认后再补。在此之前默认保留所有权利。
+训练代码与权重位于 [Me106y/PaddleSeg](https://github.com/Me106y/PaddleSeg)，按其自身的
+[Apache-2.0](https://github.com/Me106y/PaddleSeg/blob/main/LICENSE) 许可证发布。
